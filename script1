@@ -2561,14 +2561,29 @@ Invoke-Step -Name 'Printers' -Body {
         $extract = Join-Path $Script:TempDir 'KM_Drivers'
 
         try {
-            # The Konica portal refuses requests that do not look like a browser.
-            $headers = @{
+            # The Konica portal refuses requests that do not look like a browser,
+            # so its sources get browser headers. NOTHING ELSE does: these
+            # headers were being sent to Google Drive too, and they were the
+            # only difference between this download - which failed every time -
+            # and the Splashtop download, which uses the same routine without
+            # headers and worked on the same machine in the same run.
+            $konicaHeaders = @{
                 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
                 'Referer'    = 'https://onyxweb.mykonicaminolta.com/'
             }
 
-            if (-not (Invoke-Download -Url $PrinterDriverUrl -Destination $zip -MinBytes 10MB -TimeoutSec 900 -Headers $headers)) {
-                return @{ Status = 'FAILED'; Detail = 'Konica Minolta driver pack download failed' }
+            $downloaded = $false
+            foreach ($src in $PrinterDriverUrl) {
+                $h = @{}
+                if ($src -match '(?i)konicaminolta|yamayuri') { $h = $konicaHeaders }
+                if (Invoke-Download -Url $src -Destination $zip -MinBytes 10MB -TimeoutSec 900 -Headers $h) {
+                    $downloaded = $true
+                    break
+                }
+            }
+
+            if (-not $downloaded) {
+                return @{ Status = 'FAILED'; Detail = 'Konica Minolta driver pack download failed from every source - per-source reasons are in the log' }
             }
 
             if (Test-Path $extract) { Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue }
