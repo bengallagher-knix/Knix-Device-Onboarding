@@ -115,7 +115,17 @@ param(
 
     [string]$SplashtopDeployCode = 'TKXZT7R7SSSP',
 
-    [string]$SplashtopInstallerUrl = 'https://github.com/bengallagher-knix/splashtopdeployment/releases/download/splashtop-v1/Splashtop_Streamer_Windows_DEPLOY_INSTALLER_v3.8.6.0_TKXZT7R7SSSP.exe',
+    # Splashtop's GENERIC Streamer installer - no code built in. Splashtop's
+    # docs: when passing the code with dcode=, "use the generic streamer
+    # installer EXE that does *not* have the deployment code embedded".
+    # my.splashtop.com/csrs/win always redirects to the current version.
+    [string]$SplashtopInstallerUrl = 'https://my.splashtop.com/csrs/win',
+
+    # Fallback only, if the generic installer cannot be downloaded: your
+    # deployment package. It is saved as Splashtop_Streamer-<code>.exe (Splashtop
+    # reads a code from "-<code>" at the end of the file name) and run WITHOUT
+    # dcode=.
+    [string]$SplashtopDeployPackageUrl = 'https://github.com/bengallagher-knix/splashtopdeployment/releases/download/splashtop-v1/Splashtop_Streamer_Windows_DEPLOY_INSTALLER_v3.8.6.0_TKXZT7R7SSSP.exe',
 
     # Splashtop cannot put a deployment code onto an existing install - its own
     # docs say "Upgrade is not supported using Easy Deployment". So a Streamer
@@ -1637,6 +1647,99 @@ function Uninstall-SplashtopStreamer {
 }
 
 <#
+    Downloads a Splashtop installer, preferring the GENERIC one.
+
+    Splashtop: when the code is passed with dcode=, "use the generic streamer
+    installer EXE that does *not* have the deployment code embedded".
+
+    Fallback: the deployment package, saved as Splashtop_Streamer-<code>.exe.
+    Splashtop reads a 12-digit code from "-<code>" at the end of an installer's
+    file name. Earlier versions of this script renamed it to
+    SplashtopStreamer.exe, which dropped any code carried in the name.
+#>
+function Get-SplashtopInstaller {
+
+    $generic = Join-Path $Script:TempDir 'Splashtop_Streamer_generic.exe'
+    if (Invoke-Download -Url $SplashtopInstallerUrl -Destination $generic -MinBytes 10MB -TimeoutSec 900) {
+        if (Test-InstallerSignature -Path $generic -ExpectedSubject 'Splashtop') {
+            return [pscustomobject]@{
+                Kind = 'generic'
+                Path = $generic
+                Args = @('prevercheck', '/s', '/i', "dcode=$SplashtopDeployCode,confirm_d=0,hidewindow=1")
+            }
+        }
+        Remove-Item $generic -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Log 'Generic Splashtop installer unavailable - falling back to the deployment package.' 'WARN'
+
+    $package = Join-Path $Script:TempDir "Splashtop_Streamer-$SplashtopDeployCode.exe"
+    if (Invoke-Download -Url $SplashtopDeployPackageUrl -Destination $package -MinBytes 10MB -TimeoutSec 900) {
+        if (Test-InstallerSignature -Path $package -ExpectedSubject 'Splashtop') {
+            # The package carries its own code, so no dcode= - Splashtop's
+            # Easy Deployment form.
+            return [pscustomobject]@{
+                Kind = 'deployment package'
+                Path = $package
+                Args = @('prevercheck', '/s', '/i', 'confirm_d=0,hidewindow=1')
+            }
+        }
+        Remove-Item $package -Force -ErrorAction SilentlyContinue
+    }
+
+    return $null
+}
+
+<#
+    Runs a Splashtop installer and polls for the deployment code. The
+    installer often stays resident after it finishes, so it is not waited on:
+    once DCode appears it gets 20 seconds to finish, then its process tree is
+    ended.
+#>
+function Invoke-SplashtopInstaller {
+    param(
+        [Parameter(Mandatory)]$Installer,
+        [string]$Label = 'splashtop'
+    )
+
+    $result = Invoke-NativeUntil -FilePath $Installer.Path -Arguments $Installer.Args -Label $Label -TimeoutSec 300 -PollSeconds 5 -GraceSeconds 20 -SuccessTest { Test-SplashtopDeployCode -Code $SplashtopDeployCode }
+
+    if ($result.ExitCode -in @(1641, 3010)) { $Script:RebootNeeded = $true }
+
+    if ($result.Success) {
+        Write-Log "Deployment code applied ($Label) after $($result.Seconds)s." 'SUCCESS'
+        return $true
+    }
+
+    Write-Log "$Label ended without the deployment code appearing (exit $($result.ExitCode), killed=$($result.Killed))." 'WARN'
+    return $false
+}
+
+function Start-SplashtopServices {
+    $svc = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Splashtop*' -or $_.DisplayName -like '*Splashtop*' })
+    foreach ($s in $svc) {
+        Write-Log "Splashtop service: $($s.DisplayName) [$($s.Status)]"
+        if ($s.Status -ne 'Running' -and $s.StartType -ne 'Disabled') {
+            try { Start-Service -Name $s.Name -ErrorAction Stop; Write-Log "Started $($s.Name)." }
+            catch { Write-Log "Could not start $($s.Name): $($_.Exception.Message)" 'WARN' }
+        }
+    }
+    if ($svc.Count -eq 0) { Write-Log 'No Splashtop service found.' 'WARN' }
+}
+
+<#
+    " - team '<name>'" from the CSRSTeamName registry value, or empty. Shows
+    in the summary which Splashtop team the Streamer joined.
+#>
+function Get-SplashtopTeamText {
+    foreach ($p in $Script:SplashtopRegPaths) {
+        $t = (Get-ItemProperty -Path $p -Name 'CSRSTeamName' -ErrorAction SilentlyContinue).CSRSTeamName
+        if ($t) { return " - team '$t'" }
+    }
+    return ''
+}
+
+<#
     Writes everything under the Splashtop key to the log, so a failed
     enrolment check can be diagnosed from the log alone - it shows where (and
     whether) this Streamer build keeps its deployment code. Values whose names
@@ -1811,7 +1914,7 @@ function Get-DeviceHealth {
         }
         else {
             $missing = @()
-            if (-not (Get-PrinterDriver -Name $Script:KnixPrinterDriver -ErrorAction SilentlyContinue)) { $missing += 'driver' }
+            if (-not (Get-PrinterDriver -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'KONICA MINOLTA Universal PS*' })) { $missing += 'driver' }
             foreach ($kp in $Script:KnixPrinters) {
                 $obj = Get-Printer -Name $kp.Name -ErrorAction SilentlyContinue
                 if (-not $obj) { $missing += $kp.Name; continue }
@@ -2132,128 +2235,92 @@ Invoke-Step -Name 'Malwarebytes' -Body {
 
 # ============================================================================
 # STEP 2 - SPLASHTOP STREAMER
-# Fix for "installs but then asks for the deployment code": the code has to be
-# passed to the installer as dcode=<code> inside the /i parameter string. The
-# old script relied on the code being embedded in the EXE and passed nothing.
+#
+# Follows Splashtop's documented method exactly. Two rules from Splashtop's
+# own support articles drive this step:
+#
+#   * When the code is supplied with dcode=, "use the generic streamer
+#     installer EXE that does *not* have the deployment code embedded".
+#     Earlier versions of this script passed dcode= to the deployment package,
+#     which has a code built in - the combination Splashtop says not to use.
+#
+#   * To switch the code on a Streamer that is already installed, run the
+#     generic installer with dcode= over it.
+#
+# So: generic installer + dcode= in place first; if the code still does not
+# appear, uninstall and install fresh. The deployment package is only a
+# fallback for when the generic installer cannot be downloaded.
+#
+# "Applied" means the DCode registry value holds the code - the value other
+# Splashtop deployment scripts read - not merely that the Streamer exists.
 # ============================================================================
 
 Invoke-Step -Name 'Splashtop' -Body {
-
 
     $isInstalled = Test-SplashtopInstalled
     $isEnrolled  = if ($isInstalled) { Test-SplashtopDeployCode -Code $SplashtopDeployCode } else { $false }
 
     if ($isInstalled -and $isEnrolled) {
-        $svc = Get-Service -ErrorAction SilentlyContinue |
-               Where-Object { $_.Name -like '*SplashtopRemote*' -or $_.DisplayName -like '*Splashtop*' }
-        foreach ($s in $svc) {
-            Write-Log "Splashtop service: $($s.DisplayName) [$($s.Status)]"
-            if ($s.Status -ne 'Running' -and $s.StartType -ne 'Disabled') {
-                try { Start-Service -Name $s.Name -ErrorAction Stop; Write-Log "Started $($s.Name)." }
-                catch { Write-Log "Could not start $($s.Name): $($_.Exception.Message)" 'WARN' }
+        Start-SplashtopServices
+        return @{ Status = 'ALREADY OK'; Detail = "Enrolled with deployment code $SplashtopDeployCode$(Get-SplashtopTeamText)" }
+    }
+
+    $installer = Get-SplashtopInstaller
+    if (-not $installer) {
+        return @{ Status = 'FAILED'; Detail = 'Could not download a validly signed Splashtop installer from any source' }
+    }
+
+    try {
+        $how = ''
+
+        # --- 1. In place: generic installer + dcode= over the existing Streamer
+        # Only the generic installer takes a code this way, so the fallback
+        # package skips straight to the reinstall.
+        if ($isInstalled -and $installer.Kind -eq 'generic') {
+            Write-Log "Splashtop is installed without deployment code $SplashtopDeployCode - applying it in place." 'WARN'
+            if (Invoke-SplashtopInstaller -Installer $installer -Label 'splashtop-inplace') {
+                $how = 'applied in place'
             }
         }
-        return @{ Status = 'ALREADY OK'; Detail = 'Installed and enrolled with deployment code' }
-    }
 
-    # Download and verify the installer BEFORE touching the existing Streamer,
-    # so a device is never left without one because the installer was missing.
-    $exe = Join-Path $Script:TempDir 'SplashtopStreamer.exe'
-    if (-not (Invoke-Download -Url $SplashtopInstallerUrl -Destination $exe -MinBytes 20MB -TimeoutSec 900)) {
-        return @{ Status = 'FAILED'; Detail = 'Installer download failed' }
-    }
+        # --- 2. Still no code on an installed Streamer: uninstall, then fresh -
+        if (-not $how -and $isInstalled) {
 
-    if (-not (Test-InstallerSignature -Path $exe)) {
-        Remove-Item $exe -Force -ErrorAction SilentlyContinue
-        return @{ Status = 'FAILED'; Detail = 'Installer signature not valid - refused to run' }
-    }
+            if (-not $SplashtopReinstallIfNotEnrolled) {
+                Write-SplashtopDiagnostics
+                return @{ Status = 'FAILED'; Detail = "Installed without deployment code $SplashtopDeployCode; in-place apply did not take and reinstall is turned off (SplashtopReinstallIfNotEnrolled)" }
+            }
 
-    # --- Installed but not enrolled: uninstall, then install fresh -----------
-    # Splashtop's article "Command-line parameters to silently install your
-    # deployable Splashtop Streamer" says:
-    #   Easy Deployment:  "Upgrade is not supported using Easy Deployment."
-    #   12-digit upgrade: streamer.exe prevercheck /s /i hidewindow=1   (no dcode)
-    # So there is NO supported way to put a code onto an existing Streamer in
-    # place. That is why re-running the installer over the top never stuck.
-    # The documented route is uninstall, then a NEW install with dcode=.
-    if ($isInstalled -and -not $isEnrolled) {
+            Write-Log 'Code still not applied - uninstalling the Streamer so it can be installed fresh with the code.' 'WARN'
 
-        if (-not $SplashtopReinstallIfNotEnrolled) {
-            Remove-Item $exe -Force -ErrorAction SilentlyContinue
+            # Record what was there first, including which team, if any.
             Write-SplashtopDiagnostics
-            return @{ Status = 'FAILED'; Detail = "Installed without deployment code $SplashtopDeployCode; reinstall is turned off (SplashtopReinstallIfNotEnrolled)" }
+
+            if (-not (Uninstall-SplashtopStreamer)) {
+                return @{ Status = 'FAILED'; Detail = 'Existing Streamer could not be uninstalled, so the deployment code could not be applied' }
+            }
         }
 
-        Write-Log "Splashtop is installed WITHOUT deployment code $SplashtopDeployCode." 'WARN'
-        Write-Log 'Splashtop does not support adding a code to an existing install, so it will be uninstalled and reinstalled with the code.' 'WARN'
-
-        # Record what was there first - including which team, if any.
-        Write-SplashtopDiagnostics
-
-        if (-not (Uninstall-SplashtopStreamer)) {
-            Remove-Item $exe -Force -ErrorAction SilentlyContinue
-            return @{ Status = 'FAILED'; Detail = 'Existing Streamer could not be uninstalled, so the deployment code could not be applied' }
-        }
-    }
-
-    # --- New install with the deployment code --------------------------------
-    # Splashtop's documented syntax. prevercheck is marked REQUIRED.
-    #   streamer.exe prevercheck /s /i dcode=your_code,confirm_d=0,hidewindow=1
-    # The second set is the Easy Deployment form, for a package with the code
-    # built in.
-    #
-    # The installer often stays resident after finishing, so success is polled
-    # for. What is polled for is the deployment code appearing - not merely the
-    # Streamer being on disk, which once got the installer killed ~50s in,
-    # before it had written the code.
-    $argSets = @()
-    $argSets += ,@('prevercheck', '/s', '/i', "dcode=$SplashtopDeployCode,confirm_d=0,hidewindow=1")
-    $argSets += ,@('prevercheck', '/s', '/i', 'confirm_d=0,hidewindow=1')
-
-    $enrolled = $false
-    $attempt  = 0
-
-    foreach ($set in $argSets) {
-
-        $attempt++
-
-        $result = Invoke-NativeUntil -FilePath $exe -Arguments $set -Label "splashtop-$attempt" -TimeoutSec 300 -PollSeconds 5 -GraceSeconds 20 -SuccessTest { Test-SplashtopDeployCode -Code $SplashtopDeployCode }
-
-        if ($result.ExitCode -in @(1641, 3010)) { $Script:RebootNeeded = $true }
-
-        if ($result.Success) {
-            Write-Log "Deployment code applied on attempt $attempt after $($result.Seconds)s." 'SUCCESS'
-            $enrolled = $true
-            break
+        # --- 3. Fresh install ---------------------------------------------------
+        if (-not $how) {
+            if (Invoke-SplashtopInstaller -Installer $installer -Label 'splashtop-fresh') {
+                $how = if ($isInstalled) { 'reinstalled with the code' } else { 'installed with the code' }
+            }
         }
 
-        Write-Log "Attempt $attempt ended without the deployment code appearing (exit $($result.ExitCode), killed=$($result.Killed))." 'WARN'
-        Start-Sleep -Seconds 5
-    }
+        Start-SplashtopServices
 
-    Remove-Item $exe -Force -ErrorAction SilentlyContinue
-
-    if (-not (Test-SplashtopInstalled)) {
-        return @{ Status = 'FAILED'; Detail = 'Streamer is not installed after every attempt' }
-    }
-
-    $svcFound = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*Splashtop*' })
-    foreach ($s in $svcFound) {
-        Write-Log "Splashtop service: $($s.DisplayName) [$($s.Status)]"
-        if ($s.Status -ne 'Running' -and $s.StartType -ne 'Disabled') {
-            try { Start-Service -Name $s.Name -ErrorAction Stop; Write-Log "Started $($s.Name)." }
-            catch { Write-Log "Could not start $($s.Name): $($_.Exception.Message)" 'WARN' }
+        if (-not $how) {
+            # Honest failure, with everything needed to see why.
+            Write-SplashtopDiagnostics
+            return @{ Status = 'FAILED'; Detail = "Deployment code $SplashtopDeployCode still not applied using the $($installer.Kind) installer - registry dump is in the log" }
         }
-    }
-    if ($svcFound.Count -eq 0) { Write-Log 'No Splashtop service found after install.' 'WARN' }
 
-    if (-not $enrolled) {
-        # Honest failure, plus everything needed to see why.
-        Write-SplashtopDiagnostics
-        return @{ Status = 'FAILED'; Detail = "Streamer installed but deployment code $SplashtopDeployCode was not applied - registry dump is in the log" }
+        return @{ Status = 'INSTALLED'; Detail = "Deployment code $SplashtopDeployCode $how ($($installer.Kind) installer)$(Get-SplashtopTeamText)" }
     }
-
-    return @{ Status = 'INSTALLED'; Detail = "Streamer enrolled with deployment code $SplashtopDeployCode" }
+    finally {
+        Remove-Item $installer.Path -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # ============================================================================
@@ -2475,7 +2542,16 @@ Invoke-Step -Name 'Printers' -Body {
     }
 
     # --- 1. Driver -----------------------------------------------------------
-    if (Get-PrinterDriver -Name $driverName -ErrorAction SilentlyContinue) {
+    # Match the driver by prefix: Konica pack releases spell the name slightly
+    # differently, and the exact spelling is read from the INF on install.
+    $installedDriver = Get-PrinterDriver -ErrorAction SilentlyContinue |
+                       Where-Object { $_.Name -like 'KONICA MINOLTA Universal PS*' } |
+                       Sort-Object { $_.Name.Length } |
+                       Select-Object -First 1
+
+    if ($installedDriver) {
+        $driverName = $installedDriver.Name
+        $Script:KnixPrinterDriver = $driverName
         Write-Log "$driverName is already installed - skipping the driver download."
     }
     else {
@@ -2491,7 +2567,7 @@ Invoke-Step -Name 'Printers' -Body {
                 'Referer'    = 'https://onyxweb.mykonicaminolta.com/'
             }
 
-            if (-not (Invoke-Download -Url $PrinterDriverUrl -Destination $zip -MinBytes 100MB -TimeoutSec 900 -Headers $headers)) {
+            if (-not (Invoke-Download -Url $PrinterDriverUrl -Destination $zip -MinBytes 10MB -TimeoutSec 900 -Headers $headers)) {
                 return @{ Status = 'FAILED'; Detail = 'Konica Minolta driver pack download failed' }
             }
 
@@ -2512,14 +2588,45 @@ Invoke-Step -Name 'Printers' -Body {
 
             # Find the INF rather than trusting a fixed path - Konica has moved
             # the folder layout between pack releases. Prefer the x64 PS build.
-            $inf = Get-ChildItem -Path $extract -Recurse -Filter 'KOAWOA__.inf' -ErrorAction SilentlyContinue |
-                   Sort-Object { if ($_.FullName -match '\\PS\\.*Win_x64\\') { 0 } else { 1 } } |
-                   Select-Object -First 1
+            # Find the driver by what it IS, not by file name. Konica renames the
+            # INF between pack releases - this used to hard-code KOAWOA__.inf,
+            # which a different pack does not contain - so every INF is read
+            # and the one defining a "Universal PS" printer is used. The
+            # 64-bit PostScript build wins over 32-bit and ARM builds.
+            $candidates = @()
+            foreach ($f in @(Get-ChildItem -Path $extract -Recurse -Filter '*.inf' -ErrorAction SilentlyContinue)) {
+                $text = ''
+                try { $text = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop } catch { continue }
+                $names = @([regex]::Matches($text, '(?i)"(KONICA MINOLTA Universal PS[^"]*)"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+                if ($names.Count -eq 0) { continue }
 
-            if (-not $inf) {
-                return @{ Status = 'FAILED'; Detail = 'KOAWOA__.inf not found in the driver pack - its layout may have changed' }
+                $score = 0
+                if ($f.FullName -match '(?i)x64|amd64')                 { $score += 2 }
+                if ($f.FullName -match '(?i)\\PS\\')                   { $score += 1 }
+                if ($f.FullName -match '(?i)arm64|\\x86\\|win32|\\32bit') { $score -= 3 }
+
+                $candidates += [pscustomobject]@{ Inf = $f; Names = $names; Score = $score }
             }
+
+            if ($candidates.Count -eq 0) {
+                $infList = (@(Get-ChildItem -Path $extract -Recurse -Filter '*.inf' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) | Select-Object -First 15) -join ', '
+                if (-not $infList) { $infList = 'none' }
+                return @{ Status = 'FAILED'; Detail = "No Konica Minolta Universal PS driver in the pack. INF files found: $infList" }
+            }
+
+            $pick = $candidates | Sort-Object Score -Descending | Select-Object -First 1
+            $inf  = $pick.Inf
+
+            # Add-PrinterDriver needs the name exactly as the INF spells it.
+            # Keep the configured name if the INF has it, otherwise take the
+            # shortest - the plain name rather than a longer description string.
+            if (-not ($pick.Names -contains $driverName)) {
+                $driverName = $pick.Names | Sort-Object Length | Select-Object -First 1
+            }
+            $Script:KnixPrinterDriver = $driverName
+
             Write-Log "Driver INF: $($inf.FullName)"
+            Write-Log "Driver names in that INF: $($pick.Names -join ' | ') - using '$driverName'"
 
             # Stage the driver into the Windows driver store.
             #   0    = added
