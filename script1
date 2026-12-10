@@ -145,7 +145,7 @@ param(
 
     [string]$WallpaperUrl = 'https://raw.githubusercontent.com/bengallagher-knix/knix-pride-wallpaper/main/knixwallpaper.jpg',
 
-    # Konica Minolta universal driver pack (~174 MB zip). Only downloaded when
+    # Konica Minolta Universal driver pack (zip, ~100 MB). Only downloaded when
     # the driver is missing. Printer names and IPs live with the Printers step.
     #
     # Sources are tried in order. Konica's portal links proved unreliable for
@@ -558,6 +558,16 @@ function Invoke-Native {
         if ($Arguments.Count -gt 0) { $spArgs['ArgumentList'] = $Arguments }
 
         $proc = Start-Process @spArgs
+
+        # Windows PowerShell trap: the object Start-Process returns does not
+        # hold the process handle, so once the program exits its ExitCode
+        # reads as EMPTY. Touching .Handle straight away keeps it. Without
+        # this every exit code in this script came back blank - which made
+        # successful MSI installs look failed and made the curl download
+        # fallback impossible to succeed. Its own try: a program that has
+        # already exited makes .Handle throw, and that must not be mistaken
+        # for "could not start".
+        try { $null = $proc.Handle } catch { }
     }
     catch {
         Write-Log "Could not start $FilePath : $($_.Exception.Message)" 'ERROR'
@@ -570,6 +580,9 @@ function Invoke-Native {
         return -1
     }
 
+    # The timed wait can return before exit processing finishes; the untimed
+    # wait completes it so ExitCode is final.
+    $proc.WaitForExit()
     $code = $proc.ExitCode
 
     foreach ($f in @($outFile, $errFile)) {
@@ -632,6 +645,9 @@ function Invoke-NativeUntil {
         }
         if ($Arguments.Count -gt 0) { $spArgs['ArgumentList'] = $Arguments }
         $proc = Start-Process @spArgs
+
+        # Keep the handle so ExitCode is readable after exit - see Invoke-Native.
+        try { $null = $proc.Handle } catch { }
     }
     catch {
         Write-Log "Could not start $FilePath : $($_.Exception.Message)" 'ERROR'
@@ -678,7 +694,12 @@ function Invoke-NativeUntil {
     }
 
     $exitCode = -1
-    try { if ($proc.HasExited) { $exitCode = $proc.ExitCode } } catch { }
+    try {
+        if ($proc.HasExited) {
+            $proc.WaitForExit()
+            $exitCode = $proc.ExitCode
+        }
+    } catch { }
 
     foreach ($f in @($outFile, $errFile)) {
         if (Test-Path $f) {
@@ -730,6 +751,108 @@ function ConvertTo-DirectDownloadUrl {
 }
 
 <#
+    Reads Google Drive's "can't scan this file for viruses" page and returns
+    the URL its "Download anyway" button submits to, or $null if the file is
+    not that page.
+
+    For files over ~100 MB Drive answers the first request with that page. The
+    download needs a second request carrying the hidden fields of the page's
+    form - id, export, confirm and a one-off uuid. confirm=t on its own is no
+    longer enough, which is why the driver download kept receiving a
+    2,471-byte page instead of the zip.
+#>
+function Get-DriveConfirmUrl {
+    param([Parameter(Mandatory)][string]$HtmlPath)
+
+    if (-not (Test-Path $HtmlPath)) { return $null }
+    if ((Get-Item $HtmlPath).Length -gt 1MB) { return $null }
+
+    try { $html = [IO.File]::ReadAllText($HtmlPath) } catch { return $null }
+    if ($html -notmatch '(?i)<html|<!doctype') { return $null }
+
+    # Current page: <form id="download-form" action="https://drive.usercontent.google.com/download">
+    # holding hidden inputs.
+    $form = [regex]::Match($html, '(?is)<form\b[^>]*\bid\s*=\s*["'']download-form["''][^>]*>(.*?)</form>')
+    if (-not $form.Success) {
+        $form = [regex]::Match($html, '(?is)<form\b[^>]*\baction\s*=\s*["''][^"'']*download[^"'']*["''][^>]*>(.*?)</form>')
+    }
+
+    if ($form.Success) {
+        $openTag = [regex]::Match($form.Value, '(?is)<form\b[^>]*>').Value
+        $action  = [regex]::Match($openTag, '(?i)\baction\s*=\s*["'']([^"'']+)["'']').Groups[1].Value
+        $action  = [System.Net.WebUtility]::HtmlDecode($action)
+        if (-not $action) { $action = 'https://drive.usercontent.google.com/download' }
+        if ($action.StartsWith('/')) { $action = 'https://drive.usercontent.google.com' + $action }
+
+        $pairs = @()
+        foreach ($m in [regex]::Matches($form.Groups[1].Value, '(?is)<input\b[^>]*>')) {
+            $tag = $m.Value
+            if ($tag -notmatch '(?i)\btype\s*=\s*["'']?hidden') { continue }
+            $name  = [regex]::Match($tag, '(?i)\bname\s*=\s*["'']([^"'']*)["'']').Groups[1].Value
+            $value = [regex]::Match($tag, '(?i)\bvalue\s*=\s*["'']([^"'']*)["'']').Groups[1].Value
+            if (-not $name) { continue }
+            $name  = [System.Net.WebUtility]::HtmlDecode($name)
+            $value = [System.Net.WebUtility]::HtmlDecode($value)
+            $pairs += ([Uri]::EscapeDataString($name) + '=' + [Uri]::EscapeDataString($value))
+        }
+
+        if ($pairs.Count -gt 0) {
+            $sep = if ($action.Contains('?')) { '&' } else { '?' }
+            return $action + $sep + ($pairs -join '&')
+        }
+    }
+
+    # Older page: a plain link carrying confirm=<token>.
+    $link = [regex]::Match($html, '(?i)href\s*=\s*["''](/uc\?export=download[^"'']*confirm=[^"'']*)["'']')
+    if ($link.Success) {
+        return 'https://drive.google.com' + [System.Net.WebUtility]::HtmlDecode($link.Groups[1].Value)
+    }
+
+    return $null
+}
+
+<#
+    True when a download landed and is at least MinBytes. When it is too small
+    it says what it got - usually a web page - because the fix depends on
+    which page it was.
+#>
+function Test-DownloadedFile {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][long]$MinBytes,
+        [string]$Via = 'download'
+    )
+
+    if (-not (Test-Path $Path)) { return $false }
+
+    $len = (Get-Item $Path).Length
+    if ($len -ge $MinBytes) {
+        Write-Log ("Downloaded {0} MB via {1} to {2}" -f [math]::Round($len / 1MB, 2), $Via, $Path) 'SUCCESS'
+        return $true
+    }
+
+    Write-Log "  Got $len bytes via $Via, need at least $MinBytes - treating as a bad response." 'WARN'
+    try {
+        $head = [IO.File]::ReadAllText($Path)
+        if ($head.Length -gt 2000) { $head = $head.Substring(0, 2000) }
+        if ($head -match '(?i)<html|<!doctype') {
+            Write-Log '  The server returned a WEB PAGE, not the file.' 'WARN'
+            if ($head -match '(?i)too many users|quota') {
+                Write-Log '  It is Google Drive''s download-quota page: too many downloads of this file recently. Retry later.' 'WARN'
+            }
+            elseif ($head -match '(?i)accounts\.google\.com|ServiceLogin|Sign in') {
+                Write-Log '  It is a Google sign-in page: set the Drive file to "Anyone with the link" (Share > General access).' 'WARN'
+            }
+            elseif ($head -match '(?i)virus') {
+                Write-Log '  It is Google Drive''s virus-scan warning page for large files.' 'WARN'
+            }
+        }
+    } catch { }
+
+    return $false
+}
+
+<#
     Download with retries, a timeout, a minimum-size sanity check (catches HTML
     error pages), and a curl.exe fallback.
 #>
@@ -778,59 +901,68 @@ function Invoke-Download {
 
             Remove-Item $Destination -Force -ErrorAction SilentlyContinue
 
+            # --- Invoke-WebRequest -------------------------------------------
+            # The web session keeps Google's cookies between the first request
+            # and the Drive confirm request below.
+            $dlSession = $null
             try {
                 Write-Log "  Invoke-WebRequest attempt $attempt of $Retries..."
-                Invoke-WebRequest -Uri $candidate -OutFile $Destination -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop @iwrExtra
+                Invoke-WebRequest -Uri $candidate -OutFile $Destination -UseBasicParsing -TimeoutSec $TimeoutSec -SessionVariable dlSession -ErrorAction Stop @iwrExtra
             }
             catch {
                 Write-Log "  Invoke-WebRequest failed: $($_.Exception.Message)" 'WARN'
             }
 
-            if ((Test-Path $Destination) -and ((Get-Item $Destination).Length -ge $MinBytes)) {
-                $mb = [math]::Round((Get-Item $Destination).Length / 1MB, 2)
-                Write-Log "Downloaded $mb MB to $Destination" 'SUCCESS'
-                return $true
-            }
+            if (Test-DownloadedFile -Path $Destination -MinBytes $MinBytes -Via 'Invoke-WebRequest') { return $true }
 
-            if (Test-Path $Destination) {
-                $got = (Get-Item $Destination).Length
-                Write-Log "  Got $got bytes, need at least $MinBytes - treating as a bad response." 'WARN'
-
-                # A small download is usually a web page instead of the file.
-                # Say so, because the fix depends on what the page was.
+            # Google Drive answers a large file with a virus-scan warning page.
+            # Submit its "Download anyway" form, as a browser would.
+            $confirmUrl = Get-DriveConfirmUrl -HtmlPath $Destination
+            if ($confirmUrl) {
+                Write-Log "  Following Google Drive's 'Download anyway' form: $confirmUrl"
+                Remove-Item $Destination -Force -ErrorAction SilentlyContinue
                 try {
-                    $head = [IO.File]::ReadAllText($Destination)
-                    if ($head.Length -gt 2000) { $head = $head.Substring(0, 2000) }
-                    if ($head -match '(?i)<html|<!doctype') {
-                        Write-Log '  The server returned a WEB PAGE, not the file.' 'WARN'
-                        if ($head -match '(?i)accounts\.google\.com|ServiceLogin|Sign in') {
-                            Write-Log '  It is a Google sign-in page: set the Drive file to "Anyone with the link" (Share > General access).' 'WARN'
-                        }
-                        elseif ($head -match '(?i)virus') {
-                            Write-Log '  It is Google Drive''s virus-scan warning page for large files.' 'WARN'
-                        }
-                    }
-                } catch { }
+                    $second = @{ Uri = $confirmUrl; OutFile = $Destination; UseBasicParsing = $true; TimeoutSec = $TimeoutSec; ErrorAction = 'Stop' }
+                    if ($dlSession) { $second['WebSession'] = $dlSession }
+                    Invoke-WebRequest @second @iwrExtra
+                }
+                catch {
+                    Write-Log "  Drive confirm request failed: $($_.Exception.Message)" 'WARN'
+                }
+                if (Test-DownloadedFile -Path $Destination -MinBytes $MinBytes -Via 'Invoke-WebRequest (Drive confirm)') { return $true }
             }
 
+            # --- curl.exe fallback -------------------------------------------
             # curl.exe ships in Windows 10 1803+ and copes with proxies,
-            # redirects and TLS quirks that Invoke-WebRequest trips over.
+            # redirects and TLS quirks that Invoke-WebRequest trips over. A
+            # cookie file carries Google's cookies into the confirm request.
             $curl = Join-Path $env:WINDIR 'System32\curl.exe'
             if (Test-Path $curl) {
+                $jar = Join-Path $Script:TempDir 'download_cookies.txt'
+                Remove-Item $jar -Force -ErrorAction SilentlyContinue
+                $curlBase = @('-L', '--fail', '--silent', '--show-error', '--max-time', "$TimeoutSec", '-c', $jar, '-b', $jar) + $curlHeaderArgs
+
                 Remove-Item $Destination -Force -ErrorAction SilentlyContinue
-                $rc = Invoke-Native -FilePath $curl -Label 'curl' -TimeoutSec ($TimeoutSec + 30) -Arguments (@(
-                    '-L','--fail','--silent','--show-error',
-                    '--max-time', "$TimeoutSec"
-                ) + $curlHeaderArgs + @(
-                    '-o', $Destination,
-                    $candidate
-                ))
-                if ($rc -eq 0 -and (Test-Path $Destination) -and ((Get-Item $Destination).Length -ge $MinBytes)) {
-                    $mb = [math]::Round((Get-Item $Destination).Length / 1MB, 2)
-                    Write-Log "Downloaded $mb MB via curl to $Destination" 'SUCCESS'
+                $rc = Invoke-Native -FilePath $curl -Label 'curl' -TimeoutSec ($TimeoutSec + 30) -Arguments ($curlBase + @('-o', $Destination, $candidate))
+
+                if ($rc -eq 0 -and (Test-DownloadedFile -Path $Destination -MinBytes $MinBytes -Via 'curl')) {
+                    Remove-Item $jar -Force -ErrorAction SilentlyContinue
                     return $true
                 }
-                Write-Log "  curl fallback did not produce a valid file (exit $rc)." 'WARN'
+
+                $confirmUrl = Get-DriveConfirmUrl -HtmlPath $Destination
+                if ($confirmUrl) {
+                    Write-Log "  curl: following Google Drive's 'Download anyway' form."
+                    Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+                    $rc = Invoke-Native -FilePath $curl -Label 'curl-confirm' -TimeoutSec ($TimeoutSec + 30) -Arguments ($curlBase + @('-o', $Destination, $confirmUrl))
+                    if ($rc -eq 0 -and (Test-DownloadedFile -Path $Destination -MinBytes $MinBytes -Via 'curl (Drive confirm)')) {
+                        Remove-Item $jar -Force -ErrorAction SilentlyContinue
+                        return $true
+                    }
+                }
+
+                Remove-Item $jar -Force -ErrorAction SilentlyContinue
+                Write-Log "  curl did not produce a valid file (exit $rc)." 'WARN'
             }
 
             Start-Sleep -Seconds (5 * $attempt)
@@ -1914,7 +2046,7 @@ function Get-DeviceHealth {
         }
         else {
             $missing = @()
-            if (-not (Get-PrinterDriver -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'KONICA MINOLTA Universal PS*' })) { $missing += 'driver' }
+            if (-not (Get-PrinterDriver -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'KONICA MINOLTA Universal*' })) { $missing += 'driver' }
             foreach ($kp in $Script:KnixPrinters) {
                 $obj = Get-Printer -Name $kp.Name -ErrorAction SilentlyContinue
                 if (-not $obj) { $missing += $kp.Name; continue }
@@ -2492,8 +2624,9 @@ Invoke-Step -Name 'CoreApps' -Body {
 # ============================================================================
 # STEP 4 - KONICA MINOLTA PRINTERS
 #
-# All three models use the one KONICA MINOLTA Universal PS driver, so the
-# ~174 MB driver pack is only downloaded when that driver is missing. Each
+# All three models share one KONICA MINOLTA Universal driver (PCL6 from the
+# Knix Drive pack, or PS), so the driver pack is only downloaded when no
+# Konica Universal driver is installed. Each
 # printer is then checked against its expected driver and port and corrected
 # if it has drifted.
 #
@@ -2542,10 +2675,10 @@ Invoke-Step -Name 'Printers' -Body {
     }
 
     # --- 1. Driver -----------------------------------------------------------
-    # Match the driver by prefix: Konica pack releases spell the name slightly
-    # differently, and the exact spelling is read from the INF on install.
+    # Match the driver by prefix: any Konica Minolta Universal driver (PS, PCL
+    # or XPS) will do, and the exact name is read from the INF on install.
     $installedDriver = Get-PrinterDriver -ErrorAction SilentlyContinue |
-                       Where-Object { $_.Name -like 'KONICA MINOLTA Universal PS*' } |
+                       Where-Object { $_.Name -like 'KONICA MINOLTA Universal*' } |
                        Sort-Object { $_.Name.Length } |
                        Select-Object -First 1
 
@@ -2589,7 +2722,7 @@ Invoke-Step -Name 'Printers' -Body {
             if (Test-Path $extract) { Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue }
 
             # ZipFile is many times faster than Expand-Archive on Windows
-            # PowerShell 5.1, which matters on a 174 MB pack.
+            # PowerShell 5.1, which matters on a ~100 MB pack.
             Write-Log 'Extracting driver pack...'
             try {
                 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -2604,21 +2737,28 @@ Invoke-Step -Name 'Printers' -Body {
             # Find the INF rather than trusting a fixed path - Konica has moved
             # the folder layout between pack releases. Prefer the x64 PS build.
             # Find the driver by what it IS, not by file name. Konica renames the
-            # INF between pack releases - this used to hard-code KOAWOA__.inf,
-            # which a different pack does not contain - so every INF is read
-            # and the one defining a "Universal PS" printer is used. The
-            # 64-bit PostScript build wins over 32-bit and ARM builds.
+            # INF between pack releases - this used to hard-code KOAWOA__.inf -
+            # so every INF is read and the ones defining a Konica Minolta
+            # Universal printer driver are candidates.
+            #
+            # Any Universal driver will do: Knix's Google Drive copy is the
+            # Universal PCL6 pack (UPDPCL6Win_*.zip), Konica's own downloads may
+            # be the PS pack, and both print to these bizhub models. Preference
+            # when a pack has several: PS, then PCL, then XPS. 64-bit builds win
+            # over 32-bit and ARM builds.
             $candidates = @()
             foreach ($f in @(Get-ChildItem -Path $extract -Recurse -Filter '*.inf' -ErrorAction SilentlyContinue)) {
                 $text = ''
                 try { $text = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop } catch { continue }
-                $names = @([regex]::Matches($text, '(?i)"(KONICA MINOLTA Universal PS[^"]*)"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+                $names = @([regex]::Matches($text, '(?i)"(KONICA MINOLTA Universal (?:PS|PCL6?|XPS)\b[^"]*)"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
                 if ($names.Count -eq 0) { continue }
 
                 $score = 0
-                if ($f.FullName -match '(?i)x64|amd64')                 { $score += 2 }
-                if ($f.FullName -match '(?i)\\PS\\')                   { $score += 1 }
-                if ($f.FullName -match '(?i)arm64|\\x86\\|win32|\\32bit') { $score -= 3 }
+                if ($f.FullName -match '(?i)x64|amd64')                    { $score += 10 }
+                if ($f.FullName -match '(?i)arm64|[\\_]x86\b|win32|32bit')    { $score -= 30 }
+                if (@($names | Where-Object { $_ -match '(?i)Universal PS\b' }).Count -gt 0)       { $score += 3 }
+                elseif (@($names | Where-Object { $_ -match '(?i)Universal PCL' }).Count -gt 0)    { $score += 2 }
+                else                                                                                { $score += 1 }
 
                 $candidates += [pscustomobject]@{ Inf = $f; Names = $names; Score = $score }
             }
@@ -2626,22 +2766,14 @@ Invoke-Step -Name 'Printers' -Body {
             if ($candidates.Count -eq 0) {
                 $infList = (@(Get-ChildItem -Path $extract -Recurse -Filter '*.inf' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) | Select-Object -First 15) -join ', '
                 if (-not $infList) { $infList = 'none' }
-                return @{ Status = 'FAILED'; Detail = "No Konica Minolta Universal PS driver in the pack. INF files found: $infList" }
+                return @{ Status = 'FAILED'; Detail = "No Konica Minolta Universal driver in the pack. INF files found: $infList" }
             }
 
             $pick = $candidates | Sort-Object Score -Descending | Select-Object -First 1
             $inf  = $pick.Inf
 
-            # Add-PrinterDriver needs the name exactly as the INF spells it.
-            # Keep the configured name if the INF has it, otherwise take the
-            # shortest - the plain name rather than a longer description string.
-            if (-not ($pick.Names -contains $driverName)) {
-                $driverName = $pick.Names | Sort-Object Length | Select-Object -First 1
-            }
-            $Script:KnixPrinterDriver = $driverName
-
             Write-Log "Driver INF: $($inf.FullName)"
-            Write-Log "Driver names in that INF: $($pick.Names -join ' | ') - using '$driverName'"
+            Write-Log "Driver names in that INF: $($pick.Names -join ' | ')"
 
             # Stage the driver into the Windows driver store.
             #   0    = added
@@ -2654,19 +2786,30 @@ Invoke-Step -Name 'Printers' -Body {
                 Write-Log "pnputil returned $rc - attempting to register the driver regardless." 'WARN'
             }
 
-            # Register it with the spooler. If the name lookup fails, point it
-            # straight at the INF as a second route.
-            try {
-                Add-PrinterDriver -Name $driverName -ErrorAction Stop
-            }
-            catch {
-                Write-Log "Add-PrinterDriver by name failed ($($_.Exception.Message)) - retrying from the INF." 'WARN'
-                Add-PrinterDriver -Name $driverName -InfPath $inf.FullName -ErrorAction Stop
+            # Register it with the spooler. Add-PrinterDriver needs the name
+            # EXACTLY as the INF defines it, and an INF can carry several
+            # similar strings, so each candidate is tried - the configured
+            # name first, then shortest first - until the spooler shows one.
+            $tryNames = @($pick.Names | Sort-Object @{ Expression = { if ($_ -eq $driverName) { 0 } else { 1 } } }, Length)
+            $registered = $null
+
+            foreach ($n in $tryNames) {
+                try {
+                    Add-PrinterDriver -Name $n -ErrorAction Stop
+                }
+                catch {
+                    try { Add-PrinterDriver -Name $n -InfPath $inf.FullName -ErrorAction Stop }
+                    catch { Write-Log "  Add-PrinterDriver '$n' failed: $($_.Exception.Message)" 'WARN' }
+                }
+                if (Get-PrinterDriver -Name $n -ErrorAction SilentlyContinue) { $registered = $n; break }
             }
 
-            if (-not (Get-PrinterDriver -Name $driverName -ErrorAction SilentlyContinue)) {
-                return @{ Status = 'FAILED'; Detail = "$driverName did not register with the spooler" }
+            if (-not $registered) {
+                return @{ Status = 'FAILED'; Detail = "No driver from $($inf.Name) registered with the spooler. Tried: $($tryNames -join ', ')" }
             }
+
+            $driverName = $registered
+            $Script:KnixPrinterDriver = $driverName
 
             Write-Log "$driverName installed." 'SUCCESS'
             $changes += 'driver installed'
@@ -2675,7 +2818,7 @@ Invoke-Step -Name 'Printers' -Body {
             return @{ Status = 'FAILED'; Detail = "Driver install failed: $($_.Exception.Message)" }
         }
         finally {
-            # 174 MB zip plus the extracted tree - never leave these behind.
+            # ~100 MB zip plus the extracted tree - never leave these behind.
             Remove-Item $zip -Force -ErrorAction SilentlyContinue
             Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -3025,11 +3168,24 @@ Invoke-Step -Name 'Wallpaper' -Body {
     # --- 3. Apply to the default profile so NEW users get it too ------------
     $defaultHive = 'C:\Users\Default\NTUSER.DAT'
     if (Test-Path $defaultHive) {
-        $loaded = $false
+
+        # Loaded or not is checked by looking at the registry itself, not by
+        # trusting reg.exe's exit code. While the Default hive stays loaded,
+        # Windows cannot build a profile for a NEW account from it - so it must
+        # never be left loaded.
+        $hiveKey = 'Registry::HKEY_USERS\KnixDefault'
+
+        # A copy left loaded by an interrupted earlier run blocks a fresh load.
+        if (Test-Path $hiveKey) {
+            Write-Log 'Default user hive was still loaded from an earlier run - unloading it first.' 'WARN'
+            [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+            Invoke-Native -FilePath 'reg.exe' -Arguments @('unload','HKU\KnixDefault') -TimeoutSec 60 -Label 'reg-unload' | Out-Null
+        }
+
         try {
-            $rc = Invoke-Native -FilePath 'reg.exe' -TimeoutSec 60 -Label 'reg-load' -Arguments @('load','HKU\KnixDefault', $defaultHive)
-            $loaded = ($rc -eq 0)
+            Invoke-Native -FilePath 'reg.exe' -TimeoutSec 60 -Label 'reg-load' -Arguments @('load','HKU\KnixDefault', $defaultHive) | Out-Null
         } catch { }
+        $loaded = Test-Path $hiveKey
 
         if ($loaded) {
             try {
@@ -3040,9 +3196,18 @@ Invoke-Step -Name 'Wallpaper' -Body {
                 Write-Log 'Default user profile wallpaper configured.'
             }
             finally {
-                [gc]::Collect(); [gc]::WaitForPendingFinalizers()
-                Start-Sleep -Seconds 2
-                Invoke-Native -FilePath 'reg.exe' -Arguments @('unload','HKU\KnixDefault') -TimeoutSec 60 -Label 'reg-unload' | Out-Null
+                # Unload, retrying: PowerShell can hold a handle to the hive for
+                # a moment, and the unload fails while it does.
+                for ($u = 1; $u -le 5; $u++) {
+                    [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+                    Start-Sleep -Seconds 2
+                    Invoke-Native -FilePath 'reg.exe' -Arguments @('unload','HKU\KnixDefault') -TimeoutSec 60 -Label 'reg-unload' | Out-Null
+                    if (-not (Test-Path $hiveKey)) { break }
+                }
+                if (Test-Path $hiveKey) {
+                    Write-Log 'Could not unload the Default user hive. It stays loaded until the next reboot, and a NEW account signing in before then may not get a proper profile. Reboot this device.' 'ERROR'
+                    $Script:RebootNeeded = $true
+                }
             }
         }
         else {
